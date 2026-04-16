@@ -1,0 +1,2726 @@
+#!/usr/bin/env python3
+"""FlowGuard - Extended Linux System Management Toolbar.
+
+Tray indicator + tabbed window with Dashboard, Processes, Network, Disk,
+Quick Actions, and Alerts.  Replaces sysguard with a proper GUI while
+keeping the same lightweight threat-detection engine.
+"""
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('AyatanaAppIndicator3', '0.1')
+
+from gi.repository import Gtk, GLib, Gdk, Pango, AyatanaAppIndicator3 as AppIndicator3
+
+import psutil
+import subprocess
+import os
+import sys
+import signal
+import time
+import json
+import fcntl
+import socket
+import threading
+import collections
+import ipaddress
+import stat
+from datetime import datetime
+from pathlib import Path
+from operator import itemgetter
+
+# ──────────────────────────────────────────────────────────────────────
+# Constants
+# ──────────────────────────────────────────────────────────────────────
+
+APP_ID = "flowguard"
+APP_TITLE = "FlowGuard"
+DATA_DIR = Path.home() / ".local/share/flowguard"
+OLD_DATA_DIR = Path.home() / ".local/share/sysguard"
+LOG_FILE = DATA_DIR / "alerts.log"
+BLOCKED_IPS_FILE = DATA_DIR / "blocked_ips.txt"
+WINDOW_STATE_FILE = DATA_DIR / "window.json"
+LOCK_FILE = DATA_DIR / "flowguard.lock"
+
+POLL_TRAY_MS = 3000
+POLL_DASHBOARD_MS = 2000
+POLL_PROCESSES_MS = 3000
+POLL_NETWORK_MS = 5000
+DEEP_SCAN_INTERVAL_S = 30
+
+CPU_WARN = 80
+RAM_WARN = 85
+
+DEFAULT_WIN_W = 900
+DEFAULT_WIN_H = 650
+
+KNOWN_SAFE = {
+    "claude", "brave", "firefox", "chrome", "chromium", "code",
+    "gnome-shell", "Xorg", "gnome-terminal", "nautilus", "Telegram",
+    "pipewire", "pulseaudio", "systemd", "dbus-daemon", "mutter",
+    "gjs", "ibus-daemon", "xdg-desktop-portal", "snapd", "packagekitd",
+    "gnome-control-center", "gnome-software", "update-notifier",
+    "snap-store", "evolution", "geary", "tracker-miner", "gvfsd",
+    "at-spi2-registryd", "wireplumber", "xdg-document-portal",
+    "xdg-permission-store", "gcr-ssh-agent", "ssh-agent",
+    "gpg-agent", "dirmngr", "vite", "node", "npm", "expo",
+    "netlify", "python3", "top", "htop", "grep", "find",
+    "flowguard", "sysguard",
+}
+
+SUSPICIOUS_PATTERNS = [
+    "exec(", "eval(", "urlopen(", "urllib", "-e global",
+    "fromCharCode", "atob(", "btoa(",
+]
+
+# ──────────────────────────────────────────────────────────────────────
+# CSS Theme  (Catppuccin-Mocha inspired)
+# ──────────────────────────────────────────────────────────────────────
+
+CSS = """
+/* Base */
+window, .main-box, notebook, notebook stack {
+    background-color: #1e1e2e;
+    color: #cdd6f4;
+}
+headerbar {
+    background-color: #181825;
+    color: #cdd6f4;
+    border-bottom: 1px solid #313244;
+}
+headerbar .title { color: #89b4fa; font-weight: bold; }
+
+/* Notebook tabs */
+notebook header { background-color: #181825; }
+notebook header tabs tab {
+    background-color: #181825;
+    color: #a6adc8;
+    padding: 6px 14px;
+    border: none;
+    border-bottom: 2px solid transparent;
+}
+notebook header tabs tab:checked {
+    color: #89b4fa;
+    border-bottom: 2px solid #89b4fa;
+    background-color: #1e1e2e;
+}
+notebook header tabs tab:hover { color: #cdd6f4; }
+
+/* Labels */
+label { color: #cdd6f4; }
+label.section-title { color: #89b4fa; font-weight: bold; font-size: 13px; }
+label.mono { font-family: monospace; font-size: 12px; }
+label.dim { color: #6c7086; }
+label.alert-critical { color: #f38ba8; font-weight: bold; }
+label.alert-warning { color: #fab387; }
+label.alert-info { color: #89b4fa; }
+
+/* Progress bars */
+progressbar trough {
+    background-color: #313244;
+    border-radius: 4px;
+    min-height: 14px;
+}
+progressbar progress {
+    border-radius: 4px;
+    min-height: 14px;
+}
+progressbar.green progress { background-color: #a6e3a1; }
+progressbar.yellow progress { background-color: #f9e2af; }
+progressbar.red progress { background-color: #f38ba8; }
+progressbar.blue progress { background-color: #89b4fa; }
+
+/* Buttons */
+button {
+    background-color: #313244;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 6px 14px;
+}
+button:hover { background-color: #45475a; }
+button:active { background-color: #585b70; }
+button.destructive-action {
+    background-color: #f38ba8;
+    color: #1e1e2e;
+    border-color: #f38ba8;
+}
+button.destructive-action:hover { background-color: #eba0ac; }
+button.suggested-action {
+    background-color: #89b4fa;
+    color: #1e1e2e;
+    border-color: #89b4fa;
+}
+button.suggested-action:hover { background-color: #b4befe; }
+
+/* Entry / Search */
+entry {
+    background-color: #313244;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 6px 10px;
+    caret-color: #89b4fa;
+}
+entry:focus { border-color: #89b4fa; }
+
+/* TreeView */
+treeview { background-color: #1e1e2e; color: #cdd6f4; }
+treeview:selected { background-color: #45475a; }
+treeview header button {
+    background-color: #181825;
+    color: #a6adc8;
+    border-bottom: 1px solid #313244;
+    border-radius: 0;
+    font-weight: bold;
+    font-size: 11px;
+}
+
+/* Scrollbar */
+scrollbar slider {
+    background-color: #45475a;
+    border-radius: 4px;
+    min-width: 6px;
+    min-height: 6px;
+}
+scrollbar slider:hover { background-color: #585b70; }
+scrollbar trough { background-color: #1e1e2e; }
+
+/* Separator */
+separator { background-color: #313244; min-height: 1px; }
+
+/* Menu (tray popup) */
+menu { background-color: #1e1e2e; color: #cdd6f4; border: 1px solid #313244; }
+menu menuitem { padding: 4px 12px; }
+menu menuitem:hover { background-color: #313244; }
+
+/* Misc */
+.card {
+    background-color: #181825;
+    border-radius: 8px;
+    padding: 12px;
+    border: 1px solid #313244;
+}
+.top-proc-row { padding: 2px 8px; }
+"""
+
+# ──────────────────────────────────────────────────────────────────────
+# Helpers
+# ──────────────────────────────────────────────────────────────────────
+
+def fmt_bytes(b):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(b) < 1024:
+            return f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} PB"
+
+
+def fmt_uptime(secs):
+    d = int(secs) // 86400
+    h = (int(secs) % 86400) // 3600
+    m = (int(secs) % 3600) // 60
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    parts.append(f"{m}m")
+    return " ".join(parts)
+
+
+def pbar_class(frac):
+    if frac < 0.6:
+        return "green"
+    if frac < 0.85:
+        return "yellow"
+    return "red"
+
+
+def set_pbar(pb, frac, text=None):
+    frac = max(0.0, min(1.0, frac))
+    pb.set_fraction(frac)
+    if text is not None:
+        pb.set_text(text)
+        pb.set_show_text(True)
+    for cls in ("green", "yellow", "red"):
+        pb.get_style_context().remove_class(cls)
+    pb.get_style_context().add_class(pbar_class(frac))
+
+
+def make_label(text, css_class=None, mono=False, selectable=False):
+    lbl = Gtk.Label(label=text)
+    lbl.set_xalign(0)
+    if mono:
+        lbl.get_style_context().add_class("mono")
+    if css_class:
+        lbl.get_style_context().add_class(css_class)
+    if selectable:
+        lbl.set_selectable(True)
+    return lbl
+
+
+def make_section(title):
+    lbl = make_label(title, css_class="section-title")
+    lbl.set_margin_top(8)
+    lbl.set_margin_bottom(4)
+    return lbl
+
+
+def make_scrolled(child, hpol=Gtk.PolicyType.AUTOMATIC, vpol=Gtk.PolicyType.AUTOMATIC):
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(hpol, vpol)
+    sw.add(child)
+    return sw
+
+
+def card_box(orientation=Gtk.Orientation.VERTICAL, spacing=6):
+    box = Gtk.Box(orientation=orientation, spacing=spacing)
+    box.get_style_context().add_class("card")
+    return box
+
+
+def log_alert(msg, max_bytes=1_000_000):
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > max_bytes:
+            backup = LOG_FILE.with_suffix(".log.1")
+            if backup.exists():
+                backup.unlink()
+            LOG_FILE.rename(backup)
+        with open(LOG_FILE, "a") as f:
+            f.write(f"{datetime.now().isoformat()} {msg}\n")
+    except Exception:
+        pass
+
+
+def confirm_dialog(parent, title, message):
+    """Show a Yes/No confirmation dialog. Returns True if confirmed."""
+    dlg = Gtk.MessageDialog(
+        transient_for=parent,
+        modal=True,
+        message_type=Gtk.MessageType.QUESTION,
+        buttons=Gtk.ButtonsType.YES_NO,
+        text=title,
+    )
+    dlg.format_secondary_text(message)
+    resp = dlg.run()
+    dlg.destroy()
+    return resp == Gtk.ResponseType.YES
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Settings
+# ──────────────────────────────────────────────────────────────────────
+
+SETTINGS_FILE = DATA_DIR / "settings.json"
+
+SETTINGS_DEFAULTS = {
+    "cpu_warn": 80,
+    "ram_warn": 85,
+    "deep_scan_interval": 30,
+    "notifications_enabled": False,
+    "firewall_mode": "ui_only",       # "ui_only" or "enforced"
+    "max_alerts_memory": 500,
+    "log_max_bytes": 1_000_000,
+    "whitelist": sorted(list(KNOWN_SAFE)),
+    "cpu_spike_window": 5,
+    "zombie_bomb_threshold": 50,
+    "zombie_scan_circuit_breaker": 500,
+}
+
+
+class Settings:
+    """Persistent settings with auto-merge of new defaults."""
+
+    def __init__(self):
+        self._data = dict(SETTINGS_DEFAULTS)
+        self._load()
+
+    def _load(self):
+        try:
+            if SETTINGS_FILE.exists():
+                saved = json.loads(SETTINGS_FILE.read_text())
+                for k, v in saved.items():
+                    if k in SETTINGS_DEFAULTS:
+                        self._data[k] = v
+        except Exception:
+            pass
+
+    def save(self):
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(self._data, indent=2) + "\n")
+        except Exception:
+            pass
+
+    def get(self, key):
+        return self._data.get(key, SETTINGS_DEFAULTS.get(key))
+
+    def set(self, key, value):
+        self._data[key] = value
+
+    @property
+    def whitelist(self):
+        return set(self._data.get("whitelist", []))
+
+    @whitelist.setter
+    def whitelist(self, val):
+        self._data["whitelist"] = sorted(list(val))
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Firewall Manager
+# ──────────────────────────────────────────────────────────────────────
+
+class FirewallManager:
+    """Manages firewall rules using nft (preferred) or iptables."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self._backend = self._detect_backend()
+        self._active_rules = set()  # IPs with active firewall rules
+
+    def _detect_backend(self):
+        for cmd in ("nft", "iptables"):
+            try:
+                subprocess.run(["which", cmd], capture_output=True, check=True)
+                return cmd
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                continue
+        return None
+
+    @property
+    def backend_name(self):
+        if self._backend == "nft":
+            return "nftables"
+        elif self._backend == "iptables":
+            return "iptables"
+        return "none"
+
+    @property
+    def is_enforced(self):
+        return self.settings.get("firewall_mode") == "enforced"
+
+    def _validate_ip(self, ip_str):
+        try:
+            ipaddress.ip_address(ip_str)
+            return True
+        except ValueError:
+            return False
+
+    def _ensure_nft_table(self):
+        """Create the flowguard nft table and chain if not present."""
+        try:
+            subprocess.run(
+                ["pkexec", "nft", "add", "table", "inet", "flowguard"],
+                capture_output=True, timeout=10)
+            subprocess.run(
+                ["pkexec", "nft", "add", "chain", "inet", "flowguard", "input",
+                 "{ type filter hook input priority 0 ; }"],
+                capture_output=True, timeout=10)
+            subprocess.run(
+                ["pkexec", "nft", "add", "chain", "inet", "flowguard", "output",
+                 "{ type filter hook output priority 0 ; }"],
+                capture_output=True, timeout=10)
+        except Exception:
+            pass
+
+    def block_ip(self, ip):
+        """Add a DROP rule for the given IP. Returns (success, message)."""
+        if not self._validate_ip(ip):
+            return False, f"Invalid IP: {ip}"
+        if not self.is_enforced:
+            return True, "UI-only mode (no firewall rule added)"
+        if not self._backend:
+            return False, "No firewall backend (nft/iptables) found"
+        if ip in self._active_rules:
+            return True, "Rule already exists"
+
+        try:
+            if self._backend == "nft":
+                self._ensure_nft_table()
+                subprocess.run(
+                    ["pkexec", "nft", "add", "rule", "inet", "flowguard",
+                     "input", "ip", "saddr", ip, "drop"],
+                    capture_output=True, check=True, timeout=10)
+                subprocess.run(
+                    ["pkexec", "nft", "add", "rule", "inet", "flowguard",
+                     "output", "ip", "daddr", ip, "drop"],
+                    capture_output=True, check=True, timeout=10)
+            else:
+                subprocess.run(
+                    ["pkexec", "iptables", "-A", "INPUT", "-s", ip,
+                     "-j", "DROP"],
+                    capture_output=True, check=True, timeout=10)
+                subprocess.run(
+                    ["pkexec", "iptables", "-A", "OUTPUT", "-d", ip,
+                     "-j", "DROP"],
+                    capture_output=True, check=True, timeout=10)
+            self._active_rules.add(ip)
+            return True, f"Blocked {ip} via {self.backend_name}"
+        except subprocess.CalledProcessError as e:
+            return False, f"Failed: {e}"
+        except Exception as e:
+            return False, str(e)
+
+    def unblock_ip(self, ip):
+        """Remove DROP rule for the given IP. Returns (success, message)."""
+        if not self._validate_ip(ip):
+            return False, f"Invalid IP: {ip}"
+        if not self.is_enforced:
+            return True, "UI-only mode"
+        if not self._backend:
+            return False, "No firewall backend found"
+
+        try:
+            if self._backend == "nft":
+                # Flush and re-add all rules except this IP
+                self._active_rules.discard(ip)
+                self._rebuild_nft_rules()
+            else:
+                subprocess.run(
+                    ["pkexec", "iptables", "-D", "INPUT", "-s", ip,
+                     "-j", "DROP"],
+                    capture_output=True, timeout=10)
+                subprocess.run(
+                    ["pkexec", "iptables", "-D", "OUTPUT", "-d", ip,
+                     "-j", "DROP"],
+                    capture_output=True, timeout=10)
+                self._active_rules.discard(ip)
+            return True, f"Unblocked {ip}"
+        except Exception as e:
+            return False, str(e)
+
+    def _rebuild_nft_rules(self):
+        """Flush and recreate all nft rules from active set."""
+        try:
+            subprocess.run(
+                ["pkexec", "nft", "flush", "table", "inet", "flowguard"],
+                capture_output=True, timeout=10)
+            self._ensure_nft_table()
+            for ip in self._active_rules:
+                subprocess.run(
+                    ["pkexec", "nft", "add", "rule", "inet", "flowguard",
+                     "input", "ip", "saddr", ip, "drop"],
+                    capture_output=True, timeout=10)
+                subprocess.run(
+                    ["pkexec", "nft", "add", "rule", "inet", "flowguard",
+                     "output", "ip", "daddr", ip, "drop"],
+                    capture_output=True, timeout=10)
+        except Exception:
+            pass
+
+    def sync_rules(self, blocked_ips):
+        """Sync firewall rules to match the blocked IPs set."""
+        if not self.is_enforced:
+            # Remove all active rules when switching to UI-only
+            if self._active_rules:
+                self.cleanup()
+            return
+
+        target = set(blocked_ips)
+        to_add = target - self._active_rules
+        to_remove = self._active_rules - target
+
+        for ip in to_remove:
+            self.unblock_ip(ip)
+        for ip in to_add:
+            self.block_ip(ip)
+
+    def cleanup(self):
+        """Remove all flowguard firewall rules."""
+        if not self._backend or not self._active_rules:
+            return
+        try:
+            if self._backend == "nft":
+                subprocess.run(
+                    ["pkexec", "nft", "delete", "table", "inet", "flowguard"],
+                    capture_output=True, timeout=10)
+            else:
+                for ip in list(self._active_rules):
+                    subprocess.run(
+                        ["pkexec", "iptables", "-D", "INPUT", "-s", ip,
+                         "-j", "DROP"],
+                        capture_output=True, timeout=10)
+                    subprocess.run(
+                        ["pkexec", "iptables", "-D", "OUTPUT", "-d", ip,
+                         "-j", "DROP"],
+                        capture_output=True, timeout=10)
+        except Exception:
+            pass
+        self._active_rules.clear()
+
+    def get_status(self):
+        """Return status string for UI display."""
+        if not self.is_enforced:
+            return "Firewall: UI-only mode (labels only)"
+        if not self._backend:
+            return "Firewall: No backend available"
+        n = len(self._active_rules)
+        return f"Firewall: {self.backend_name} enforced ({n} active rules)"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Threat Detection Engine
+# ──────────────────────────────────────────────────────────────────────
+
+class ThreatEngine:
+    """Smart threat detection with adaptive CPU alerts and severity scoring."""
+
+    # Threat weights for severity scoring
+    WEIGHTS = {
+        "blocked_ip": 0.9,
+        "suspicious_cmdline": 0.85,
+        "deleted_exe": 0.9,
+        "name_mismatch": 0.7,
+        "privilege_escalation": 0.8,
+        "unusual_port": 0.6,
+        "high_cpu": 0.5,
+        "zombie_bomb": 0.95,
+    }
+
+    PRIV_ESCALATION_BINS = {"sudo", "pkexec", "su", "doas"}
+
+    def __init__(self, settings, blocked_ips):
+        self.settings = settings
+        self.blocked_ips = blocked_ips
+        # {pid: deque of cpu readings}
+        self.cpu_history = {}
+        # {pid: create_time} for lifecycle tracking
+        self.seen_pids = {}
+
+    def scan(self):
+        """Run a full scan. Returns list of alert dicts."""
+        alerts = []
+        window = self.settings.get("cpu_spike_window")
+        cpu_warn = self.settings.get("cpu_warn")
+        whitelist = self.settings.whitelist
+        alive_pids = set()
+        zombie_threshold = self.settings.get("zombie_bomb_threshold")
+        circuit_breaker = self.settings.get("zombie_scan_circuit_breaker")
+
+        # ── Pre-scan: detect zombie floods (lightweight attrs only) ──
+        zombies_by_parent = collections.Counter()
+        total_zombies = 0
+        for p in psutil.process_iter(['pid', 'ppid', 'status']):
+            try:
+                if p.info.get('status') == psutil.STATUS_ZOMBIE:
+                    total_zombies += 1
+                    ppid = p.info.get('ppid', 0)
+                    if ppid and ppid > 1:
+                        zombies_by_parent[ppid] += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        # Generate zombie_bomb alerts for parents with excessive zombies
+        for ppid, count in zombies_by_parent.items():
+            if count >= zombie_threshold:
+                try:
+                    parent = psutil.Process(ppid)
+                    pname = parent.name()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pname = f"PID {ppid}"
+                alert = {
+                    "time": datetime.now().isoformat(),
+                    "pid": ppid,
+                    "name": pname,
+                    "cmdline": f"parent of {count} zombies",
+                    "threats": [f"zombie bomb: {pname} (PID {ppid}) spawned {count} zombies"],
+                    "severity": "critical",
+                }
+                alerts.append(alert)
+                log_alert(json.dumps(alert))
+
+        # Circuit breaker: skip expensive per-process scan when system is
+        # flooded with zombies — return just the zombie alerts
+        if total_zombies >= circuit_breaker:
+            log_alert(f"zombie circuit breaker: {total_zombies} zombies, skipping full scan")
+            return alerts
+
+        # ── Main per-process scan (lightweight attrs, fetch expensive ones individually) ──
+        for p in psutil.process_iter(['pid', 'name', 'status', 'ppid']):
+            try:
+                pid = p.info['pid']
+                name = p.info['name'] or ""
+
+                # Skip zombie/dead processes early — they can't be inspected
+                proc_status = p.info.get('status', '')
+                if proc_status in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    alive_pids.add(pid)
+                    continue
+
+                alive_pids.add(pid)
+
+                # Fetch expensive attrs individually for live processes
+                try:
+                    cmdline_list = p.cmdline()
+                except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    cmdline_list = []
+                cmdline = " ".join(cmdline_list)
+
+                try:
+                    cpu = p.cpu_percent(interval=0)
+                except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    cpu = 0
+
+                # Track PID lifecycle
+                try:
+                    ctime = p.create_time()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    ctime = 0
+                if pid in self.seen_pids and self.seen_pids[pid] != ctime:
+                    # PID reused - reset history
+                    self.cpu_history.pop(pid, None)
+                self.seen_pids[pid] = ctime
+
+                base = name.split("/")[-1]
+                is_whitelisted = base in whitelist
+
+                threats = []
+
+                # 1. Suspicious command line patterns (always check)
+                if cmdline:
+                    for pat in SUSPICIOUS_PATTERNS:
+                        if pat in cmdline:
+                            threats.append(("suspicious_cmdline",
+                                           f"suspicious: '{pat}' in cmdline"))
+                            break
+
+                # Cache exe() — only call once per process
+                exe = None
+                try:
+                    exe = p.exe()
+                except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                    pass
+
+                # 2. Deleted executable (always check - strong malware indicator)
+                if exe:
+                    if "(deleted)" in exe or not os.path.exists(exe):
+                        threats.append(("deleted_exe",
+                                       f"deleted executable: {exe}"))
+
+                # 3. Name/exe mismatch (always check)
+                if exe:
+                    exe_base = os.path.basename(exe)
+                    if (name and exe_base and name != exe_base
+                            and not exe_base.startswith(name)
+                            and not name.startswith(exe_base)):
+                        threats.append(("name_mismatch",
+                                       f"name mismatch: name='{name}' exe='{exe_base}'"))
+
+                # 4. Privilege escalation (unexpected sudo/pkexec)
+                if base in self.PRIV_ESCALATION_BINS:
+                    try:
+                        ppid = p.info.get('ppid', 0)
+                        if ppid and ppid > 1:
+                            parent = psutil.Process(ppid)
+                            pname = parent.name()
+                            # Normal if spawned by shell or desktop
+                            if pname not in ("bash", "zsh", "sh", "fish",
+                                             "gnome-shell", "gdm-session-worker",
+                                             "sshd", "login", "systemd"):
+                                threats.append(("privilege_escalation",
+                                               f"privilege escalation: {base} from {pname}"))
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+
+                # Cache net_connections() — only call once per process
+                conns = None
+                try:
+                    conns = p.net_connections(kind='inet')
+                except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    pass
+
+                # 5. Unusual port usage (non-browser on 80/443)
+                if conns and not is_whitelisted:
+                    browser_names = {"firefox", "chrome", "chromium", "brave",
+                                     "opera", "vivaldi", "epiphany", "midori"}
+                    if base.lower() not in browser_names:
+                        for c in conns:
+                            if c.raddr and c.raddr.port in (80, 443):
+                                threats.append(("unusual_port",
+                                               f"non-browser on port {c.raddr.port}"))
+                                break
+
+                # 6. Blocked IP connections (always check)
+                if conns:
+                    for c in conns:
+                        if c.raddr and c.raddr.ip in self.blocked_ips:
+                            threats.append(("blocked_ip",
+                                           f"blocked IP: {c.raddr.ip}"))
+
+                # 7. Adaptive CPU check (skip for whitelisted)
+                if not is_whitelisted:
+                    if pid not in self.cpu_history:
+                        self.cpu_history[pid] = collections.deque(maxlen=window)
+                    self.cpu_history[pid].append(cpu)
+                    if (len(self.cpu_history[pid]) >= window and
+                            all(v > cpu_warn for v in self.cpu_history[pid])):
+                        threats.append(("high_cpu",
+                                       f"sustained high CPU: {cpu:.0f}% over {window} scans"))
+
+                if threats:
+                    # Compute severity from max weight
+                    max_weight = max(self.WEIGHTS.get(t[0], 0.3) for t in threats)
+                    if max_weight >= 0.8:
+                        severity = "critical"
+                    elif max_weight >= 0.5:
+                        severity = "warning"
+                    else:
+                        severity = "info"
+
+                    alert = {
+                        "time": datetime.now().isoformat(),
+                        "pid": pid,
+                        "name": name,
+                        "cmdline": cmdline[:200],
+                        "threats": [t[1] for t in threats],
+                        "severity": severity,
+                    }
+                    alerts.append(alert)
+                    log_alert(json.dumps(alert))
+
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        # Prune dead PIDs
+        dead = set(self.seen_pids.keys()) - alive_pids
+        for pid in dead:
+            self.seen_pids.pop(pid, None)
+            self.cpu_history.pop(pid, None)
+
+        return alerts
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 1: Dashboard
+# ──────────────────────────────────────────────────────────────────────
+
+class DashboardTab:
+    def __init__(self):
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.box.set_margin_start(16)
+        self.box.set_margin_end(16)
+        self.box.set_margin_top(12)
+        self.box.set_margin_bottom(12)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sw.add(inner)
+        self.box.pack_start(sw, True, True, 0)
+
+        # ---- System overview row ----
+        overview = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        inner.pack_start(overview, False, False, 0)
+
+        # Uptime / load / battery card
+        info_card = card_box()
+        info_card.set_size_request(220, -1)
+        self.lbl_uptime = make_label("Uptime: --", mono=True)
+        self.lbl_load = make_label("Load: --", mono=True)
+        self.lbl_battery = make_label("", mono=True)
+        info_card.pack_start(make_section("System"), False, False, 0)
+        info_card.pack_start(self.lbl_uptime, False, False, 0)
+        info_card.pack_start(self.lbl_load, False, False, 0)
+        info_card.pack_start(self.lbl_battery, False, False, 0)
+        overview.pack_start(info_card, False, True, 0)
+
+        # Network throughput card
+        net_card = card_box()
+        net_card.set_size_request(220, -1)
+        self.lbl_net_up = make_label("Up: --", mono=True)
+        self.lbl_net_down = make_label("Down: --", mono=True)
+        net_card.pack_start(make_section("Network"), False, False, 0)
+        net_card.pack_start(self.lbl_net_down, False, False, 0)
+        net_card.pack_start(self.lbl_net_up, False, False, 0)
+        overview.pack_start(net_card, False, True, 0)
+
+        # RAM + Swap card
+        ram_card = card_box()
+        self.pb_ram = Gtk.ProgressBar()
+        self.pb_swap = Gtk.ProgressBar()
+        self.lbl_mem_detail = make_label("", mono=True, css_class="dim")
+        ram_card.pack_start(make_section("Memory"), False, False, 0)
+        ram_card.pack_start(self.pb_ram, False, False, 0)
+        ram_card.pack_start(self.lbl_mem_detail, False, False, 0)
+        ram_card.pack_start(self.pb_swap, False, False, 0)
+        overview.pack_start(ram_card, True, True, 0)
+
+        # ---- CPU per-core ----
+        inner.pack_start(make_section("CPU Cores"), False, False, 0)
+        cpu_grid = Gtk.Grid()
+        cpu_grid.set_column_spacing(10)
+        cpu_grid.set_row_spacing(4)
+        self.cpu_bars = []
+        ncpu = psutil.cpu_count() or 4
+        cols = min(4, ncpu)
+        for i in range(ncpu):
+            r, c = divmod(i, cols)
+            lbl = make_label(f"Core {i}", mono=True)
+            lbl.set_size_request(55, -1)
+            pb = Gtk.ProgressBar()
+            pb.set_hexpand(True)
+            pb.set_show_text(True)
+            cpu_grid.attach(lbl, c * 2, r, 1, 1)
+            cpu_grid.attach(pb, c * 2 + 1, r, 1, 1)
+            self.cpu_bars.append(pb)
+        inner.pack_start(cpu_grid, False, False, 0)
+
+        # ---- Disk usage ----
+        inner.pack_start(make_section("Disk Usage"), False, False, 0)
+        self.disk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        inner.pack_start(self.disk_box, False, False, 0)
+        self.disk_bars = {}  # mount -> (label, progressbar)
+
+        # ---- CPU Temperature ----
+        self._has_temps = False
+        try:
+            temps = psutil.sensors_temperatures()
+            if temps:
+                self._has_temps = True
+        except (AttributeError, Exception):
+            pass
+
+        if self._has_temps:
+            inner.pack_start(make_section("CPU Temperature"), False, False, 0)
+            self.temp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            inner.pack_start(self.temp_box, False, False, 0)
+            self.temp_bars = {}
+        else:
+            self.temp_box = None
+            self.temp_bars = {}
+
+        # ---- Disk I/O ----
+        inner.pack_start(make_section("Disk I/O"), False, False, 0)
+        self.lbl_disk_io = make_label("Read: --  Write: --", mono=True)
+        inner.pack_start(self.lbl_disk_io, False, False, 0)
+        self._last_disk_io = psutil.disk_io_counters()
+        self._last_disk_io_time = time.time()
+
+        # ---- GPU (nvidia-smi) ----
+        self._has_gpu = False
+        try:
+            r = subprocess.run(["nvidia-smi", "--query-gpu=name",
+                               "--format=csv,noheader"],
+                              capture_output=True, timeout=3, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                self._has_gpu = True
+        except (FileNotFoundError, Exception):
+            pass
+
+        if self._has_gpu:
+            inner.pack_start(make_section("GPU"), False, False, 0)
+            self.lbl_gpu = make_label("GPU: --", mono=True)
+            inner.pack_start(self.lbl_gpu, False, False, 0)
+
+        # ---- Per-interface Network ----
+        inner.pack_start(make_section("Network Interfaces"), False, False, 0)
+        self.lbl_per_iface = make_label("", mono=True)
+        inner.pack_start(self.lbl_per_iface, False, False, 0)
+
+        # ---- Top processes ----
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        inner.pack_start(top_row, False, False, 0)
+
+        cpu_top = card_box()
+        cpu_top.pack_start(make_section("Top by CPU"), False, False, 0)
+        self.lbl_top_cpu = make_label("", mono=True)
+        cpu_top.pack_start(self.lbl_top_cpu, False, False, 0)
+        top_row.pack_start(cpu_top, True, True, 0)
+
+        ram_top = card_box()
+        ram_top.pack_start(make_section("Top by RAM"), False, False, 0)
+        self.lbl_top_ram = make_label("", mono=True)
+        ram_top.pack_start(self.lbl_top_ram, False, False, 0)
+        top_row.pack_start(ram_top, True, True, 0)
+
+        # net counters for delta
+        self._last_net = psutil.net_io_counters()
+        self._last_net_time = time.time()
+        self._last_net_pernic = psutil.net_io_counters(pernic=True)
+        self._last_net_pernic_time = time.time()
+
+    def update(self):
+        try:
+            self._update_inner()
+        except Exception as e:
+            log_alert(f"dashboard update error: {e}")
+
+    def _update_inner(self):
+        # CPU per-core
+        percs = psutil.cpu_percent(interval=0, percpu=True)
+        for i, pb in enumerate(self.cpu_bars):
+            if i < len(percs):
+                set_pbar(pb, percs[i] / 100, f"{percs[i]:.0f}%")
+
+        # RAM
+        ram = psutil.virtual_memory()
+        set_pbar(self.pb_ram, ram.percent / 100,
+                 f"RAM: {ram.used / (1024**3):.1f} / {ram.total / (1024**3):.1f} GB  ({ram.percent:.0f}%)")
+
+        # Memory breakdown
+        avail = getattr(ram, 'available', 0)
+        buffers = getattr(ram, 'buffers', 0)
+        cached = getattr(ram, 'cached', 0)
+        shared = getattr(ram, 'shared', 0)
+        self.lbl_mem_detail.set_text(
+            f"  Avail: {fmt_bytes(avail)}  Buf: {fmt_bytes(buffers)}  "
+            f"Cache: {fmt_bytes(cached)}  Shared: {fmt_bytes(shared)}")
+
+        # Swap
+        swap = psutil.swap_memory()
+        if swap.total > 0:
+            set_pbar(self.pb_swap, swap.percent / 100,
+                     f"Swap: {swap.used / (1024**3):.1f} / {swap.total / (1024**3):.1f} GB  ({swap.percent:.0f}%)")
+        else:
+            set_pbar(self.pb_swap, 0, "Swap: none")
+
+        # Uptime / load
+        uptime = time.time() - psutil.boot_time()
+        self.lbl_uptime.set_text(f"Uptime: {fmt_uptime(uptime)}")
+        load1, load5, load15 = psutil.getloadavg()
+        self.lbl_load.set_text(f"Load: {load1:.2f}  {load5:.2f}  {load15:.2f}")
+
+        # Battery
+        bat = psutil.sensors_battery()
+        if bat:
+            plug = "Charging" if bat.power_plugged else "Battery"
+            self.lbl_battery.set_text(f"{plug}: {bat.percent:.0f}%")
+        else:
+            self.lbl_battery.set_text("")
+
+        # Network throughput
+        now = time.time()
+        dt = now - self._last_net_time
+        if dt > 0.5:
+            net = psutil.net_io_counters()
+            up_speed = (net.bytes_sent - self._last_net.bytes_sent) / dt
+            dn_speed = (net.bytes_recv - self._last_net.bytes_recv) / dt
+            self.lbl_net_up.set_text(f"Up:   {fmt_bytes(up_speed)}/s")
+            self.lbl_net_down.set_text(f"Down: {fmt_bytes(dn_speed)}/s")
+            self._last_net = net
+            self._last_net_time = now
+
+        # CPU Temperature
+        if self._has_temps and self.temp_box is not None:
+            try:
+                temps = psutil.sensors_temperatures()
+                if temps:
+                    # Pick the first sensor group with data
+                    for sensor_name, entries in temps.items():
+                        for entry in entries:
+                            label = entry.label or sensor_name
+                            key = f"{sensor_name}_{label}"
+                            temp_c = entry.current
+                            if temp_c <= 0:
+                                continue
+                            if key not in self.temp_bars:
+                                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                                tlbl = make_label(label[:16], mono=True)
+                                tlbl.set_size_request(120, -1)
+                                pb = Gtk.ProgressBar()
+                                pb.set_hexpand(True)
+                                pb.set_show_text(True)
+                                row.pack_start(tlbl, False, False, 0)
+                                row.pack_start(pb, True, True, 0)
+                                row.show_all()
+                                self.temp_box.pack_start(row, False, False, 0)
+                                self.temp_bars[key] = pb
+                            pb = self.temp_bars[key]
+                            frac = min(temp_c / 105.0, 1.0)
+                            for cls in ("green", "yellow", "red"):
+                                pb.get_style_context().remove_class(cls)
+                            if temp_c < 60:
+                                pb.get_style_context().add_class("green")
+                            elif temp_c < 80:
+                                pb.get_style_context().add_class("yellow")
+                            else:
+                                pb.get_style_context().add_class("red")
+                            pb.set_fraction(frac)
+                            pb.set_text(f"{temp_c:.0f} C")
+                            pb.set_show_text(True)
+            except Exception:
+                pass
+
+        # Disk I/O rates
+        now_dio = time.time()
+        dt_dio = now_dio - self._last_disk_io_time
+        if dt_dio > 0.5:
+            try:
+                dio = psutil.disk_io_counters()
+                if dio and self._last_disk_io:
+                    read_speed = (dio.read_bytes - self._last_disk_io.read_bytes) / dt_dio
+                    write_speed = (dio.write_bytes - self._last_disk_io.write_bytes) / dt_dio
+                    self.lbl_disk_io.set_text(
+                        f"Read: {fmt_bytes(read_speed)}/s  Write: {fmt_bytes(write_speed)}/s")
+                self._last_disk_io = dio
+                self._last_disk_io_time = now_dio
+            except Exception:
+                pass
+
+        # GPU monitoring
+        if self._has_gpu:
+            try:
+                r = subprocess.run(
+                    ["nvidia-smi",
+                     "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, timeout=3, text=True)
+                if r.returncode == 0 and r.stdout.strip():
+                    parts = r.stdout.strip().split(", ")
+                    if len(parts) >= 4:
+                        self.lbl_gpu.set_text(
+                            f"GPU: {parts[0]}%  Temp: {parts[1]}C  "
+                            f"VRAM: {parts[2]}/{parts[3]} MiB")
+            except Exception:
+                pass
+
+        # Per-interface network
+        now_nic = time.time()
+        dt_nic = now_nic - self._last_net_pernic_time
+        if dt_nic > 0.5:
+            try:
+                pernic = psutil.net_io_counters(pernic=True)
+                lines = []
+                for iface, counters in sorted(pernic.items()):
+                    if iface == "lo":
+                        continue
+                    prev = self._last_net_pernic.get(iface)
+                    if prev:
+                        up = (counters.bytes_sent - prev.bytes_sent) / dt_nic
+                        dn = (counters.bytes_recv - prev.bytes_recv) / dt_nic
+                        lines.append(f"  {iface:<12} Up: {fmt_bytes(up):>10}/s  "
+                                     f"Down: {fmt_bytes(dn):>10}/s")
+                self.lbl_per_iface.set_text("\n".join(lines) if lines else "No interfaces")
+                self._last_net_pernic = pernic
+                self._last_net_pernic_time = now_nic
+            except Exception:
+                pass
+
+        # Disks
+        real_parts = [
+            p for p in psutil.disk_partitions(all=False)
+            if p.fstype and not p.mountpoint.startswith(("/snap", "/boot/efi"))
+        ]
+        existing = set(self.disk_bars.keys())
+        current = set()
+        for p in real_parts:
+            mp = p.mountpoint
+            current.add(mp)
+            try:
+                u = psutil.disk_usage(mp)
+            except OSError:
+                continue
+            frac = u.percent / 100
+            text = f"{mp}  {fmt_bytes(u.used)} / {fmt_bytes(u.total)}  ({u.percent:.0f}%)"
+            if mp not in self.disk_bars:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                lbl = make_label(mp, mono=True)
+                lbl.set_size_request(120, -1)
+                pb = Gtk.ProgressBar()
+                pb.set_hexpand(True)
+                pb.set_show_text(True)
+                row.pack_start(lbl, False, False, 0)
+                row.pack_start(pb, True, True, 0)
+                row.show_all()
+                self.disk_box.pack_start(row, False, False, 0)
+                self.disk_bars[mp] = (row, pb)
+            _, pb = self.disk_bars[mp]
+            set_pbar(pb, frac, text)
+        # remove stale
+        for mp in existing - current:
+            row, _ = self.disk_bars.pop(mp)
+            self.disk_box.remove(row)
+            row.destroy()
+
+        # Top 5 processes
+        procs = []
+        for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
+            try:
+                info = p.info
+                procs.append(info)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        by_cpu = sorted(procs, key=lambda x: x.get('cpu_percent') or 0, reverse=True)[:5]
+        by_ram = sorted(procs, key=lambda x: x.get('memory_percent') or 0, reverse=True)[:5]
+
+        cpu_lines = []
+        for p in by_cpu:
+            name = (p.get('name') or '?')[:22]
+            cpu_lines.append(f"{p['pid']:>7}  {name:<22} {(p.get('cpu_percent') or 0):5.1f}%")
+        self.lbl_top_cpu.set_text("\n".join(cpu_lines) if cpu_lines else "No data")
+
+        ram_lines = []
+        for p in by_ram:
+            name = (p.get('name') or '?')[:22]
+            ram_lines.append(f"{p['pid']:>7}  {name:<22} {(p.get('memory_percent') or 0):5.1f}%")
+        self.lbl_top_ram.set_text("\n".join(ram_lines) if ram_lines else "No data")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 2: Processes
+# ──────────────────────────────────────────────────────────────────────
+
+class ProcessesTab:
+    def __init__(self):
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.box.set_margin_start(8)
+        self.box.set_margin_end(8)
+        self.box.set_margin_top(8)
+
+        # Search bar
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search_row.set_margin_bottom(4)
+        self.search_entry = Gtk.Entry()
+        self.search_entry.set_placeholder_text("Search processes...")
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect("changed", self._on_filter_changed)
+        search_row.pack_start(self.search_entry, True, True, 0)
+        self.lbl_match_count = make_label("", css_class="dim")
+        search_row.pack_start(self.lbl_match_count, False, False, 0)
+        self.box.pack_start(search_row, False, False, 0)
+
+        # TreeView: PID, Name, CPU%, MEM%, User, Status
+        self.store = Gtk.ListStore(int, str, float, float, str, str)
+        self.filter_model = self.store.filter_new()
+        self.filter_model.set_visible_func(self._filter_func)
+        self.sort_model = Gtk.TreeModelSort(model=self.filter_model)
+
+        self.tree = Gtk.TreeView(model=self.sort_model)
+        self.tree.set_enable_search(False)
+        self.tree.set_headers_clickable(True)
+        self.tree.connect("button-press-event", self._on_button_press)
+
+        columns = [
+            ("PID", 0, 70),
+            ("Name", 1, 200),
+            ("CPU %", 2, 80),
+            ("MEM %", 3, 80),
+            ("User", 4, 100),
+            ("Status", 5, 80),
+        ]
+        for title, idx, width in columns:
+            if idx in (2, 3):
+                renderer = Gtk.CellRendererText()
+                renderer.set_property("xalign", 1.0)
+                col = Gtk.TreeViewColumn(title, renderer, text=idx)
+                col.set_cell_data_func(renderer, self._fmt_float)
+            else:
+                renderer = Gtk.CellRendererText()
+                col = Gtk.TreeViewColumn(title, renderer, text=idx)
+            col.set_sort_column_id(idx)
+            col.set_resizable(True)
+            col.set_min_width(width)
+            self.tree.append_column(col)
+
+        self.sort_model.set_sort_column_id(2, Gtk.SortType.DESCENDING)
+
+        sw = make_scrolled(self.tree)
+        self.box.pack_start(sw, True, True, 0)
+
+        # Context menu
+        self.ctx_menu = Gtk.Menu()
+        items = [
+            ("Kill (SIGTERM)", self._kill_term),
+            ("Force Kill (SIGKILL)", self._kill_force),
+            ("Renice (+5)", self._renice),
+            ("Open file location", self._open_location),
+        ]
+        for label, cb in items:
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", cb)
+            self.ctx_menu.append(item)
+        self.ctx_menu.show_all()
+
+        self._filter_text = ""
+
+    def focus_search(self):
+        self.search_entry.grab_focus()
+
+    @staticmethod
+    def _fmt_float(column, cell, model, iter_, data=None):
+        val = model.get_value(iter_, column.get_sort_column_id())
+        cell.set_property("text", f"{val:.1f}")
+
+    def _on_filter_changed(self, entry):
+        self._filter_text = entry.get_text().lower()
+        self.filter_model.refilter()
+        self._update_match_count()
+
+    def _update_match_count(self):
+        visible = len(self.filter_model)
+        total = len(self.store)
+        if self._filter_text:
+            self.lbl_match_count.set_text(f"{visible}/{total}")
+        else:
+            self.lbl_match_count.set_text("")
+
+    def _filter_func(self, model, iter_, data=None):
+        if not self._filter_text:
+            return True
+        name = (model[iter_][1] or "").lower()
+        pid_str = str(model[iter_][0])
+        user = (model[iter_][4] or "").lower()
+        return (self._filter_text in name or
+                self._filter_text in pid_str or
+                self._filter_text in user)
+
+    def _get_selected_pid(self):
+        sel = self.tree.get_selection()
+        model, it = sel.get_selected()
+        if it:
+            return model[it][0]
+        return None
+
+    def _on_button_press(self, widget, event):
+        if event.button == 3:  # right click
+            path_info = self.tree.get_path_at_pos(int(event.x), int(event.y))
+            if path_info:
+                path, col, cx, cy = path_info
+                self.tree.get_selection().select_path(path)
+                self.ctx_menu.popup_at_pointer(event)
+            return True
+        return False
+
+    def _get_toplevel(self):
+        w = self.box.get_toplevel()
+        return w if isinstance(w, Gtk.Window) else None
+
+    def _kill_term(self, _item):
+        pid = self._get_selected_pid()
+        if pid:
+            try:
+                name = psutil.Process(pid).name()
+            except Exception:
+                name = str(pid)
+            if not confirm_dialog(self._get_toplevel(),
+                                  "Kill Process",
+                                  f"Send SIGTERM to {name} (PID {pid})?"):
+                return
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                subprocess.Popen(["pkexec", "kill", "-15", str(pid)])
+
+    def _kill_force(self, _item):
+        pid = self._get_selected_pid()
+        if pid:
+            try:
+                name = psutil.Process(pid).name()
+            except Exception:
+                name = str(pid)
+            if not confirm_dialog(self._get_toplevel(),
+                                  "Force Kill Process",
+                                  f"Send SIGKILL to {name} (PID {pid})? This cannot be caught."):
+                return
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                subprocess.Popen(["pkexec", "kill", "-9", str(pid)])
+
+    def _renice(self, _item):
+        pid = self._get_selected_pid()
+        if pid:
+            try:
+                os.setpriority(os.PRIO_PROCESS, pid,
+                               os.getpriority(os.PRIO_PROCESS, pid) + 5)
+            except PermissionError:
+                subprocess.Popen(["pkexec", "renice", "+5", "-p", str(pid)])
+            except Exception:
+                pass
+
+    def _open_location(self, _item):
+        pid = self._get_selected_pid()
+        if pid:
+            try:
+                exe = psutil.Process(pid).exe()
+                folder = os.path.dirname(exe)
+                subprocess.Popen(["xdg-open", folder])
+            except Exception:
+                pass
+
+    def update(self):
+        try:
+            self._update_inner()
+        except Exception as e:
+            log_alert(f"processes update error: {e}")
+
+    def _update_inner(self):
+        """Incremental diff-based update to avoid flicker."""
+        current = {}
+        for p in psutil.process_iter(['pid', 'name', 'cpu_percent',
+                                       'memory_percent', 'username', 'status']):
+            try:
+                info = p.info
+                pid = info['pid']
+                current[pid] = (
+                    pid,
+                    info.get('name') or '?',
+                    info.get('cpu_percent') or 0.0,
+                    info.get('memory_percent') or 0.0,
+                    info.get('username') or '?',
+                    info.get('status') or '?',
+                )
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        # Build index of existing rows by PID
+        existing = {}
+        it = self.store.get_iter_first()
+        while it is not None:
+            pid = self.store.get_value(it, 0)
+            existing[pid] = it
+            it = self.store.iter_next(it)
+
+        # Remove dead processes
+        for pid in set(existing.keys()) - set(current.keys()):
+            self.store.remove(existing[pid])
+
+        # Update existing or add new
+        for pid, row in current.items():
+            if pid in existing:
+                it = existing[pid]
+                # Update mutable columns (cpu, mem, status) only
+                self.store.set(it, 2, row[2], 3, row[3], 5, row[5])
+            else:
+                self.store.append(list(row))
+
+        self._update_match_count()
+
+    def kill_by_name(self, name):
+        """Kill processes matching name (for quick kill feature)."""
+        killed = 0
+        for p in psutil.process_iter(['pid', 'name']):
+            try:
+                if name.lower() in (p.info.get('name') or '').lower():
+                    os.kill(p.info['pid'], signal.SIGTERM)
+                    killed += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied, ProcessLookupError):
+                pass
+        return killed
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 3: Network
+# ──────────────────────────────────────────────────────────────────────
+
+class NetworkTab:
+    def __init__(self, blocked_ips, firewall=None):
+        self.blocked_ips = blocked_ips
+        self.firewall = firewall
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.box.set_margin_start(8)
+        self.box.set_margin_end(8)
+        self.box.set_margin_top(8)
+
+        # Firewall status bar
+        self.lbl_fw_status = make_label("", mono=True, css_class="dim")
+        self.box.pack_start(self.lbl_fw_status, False, False, 0)
+        self._update_fw_status()
+
+        # Bandwidth summary
+        self.lbl_bandwidth = make_label("Total Sent: --  |  Total Received: --", mono=True)
+        self.box.pack_start(self.lbl_bandwidth, False, False, 0)
+
+        # Connections table
+        self.box.pack_start(make_section("Active Connections"), False, False, 0)
+        self.conn_store = Gtk.ListStore(str, str, str, str)  # process, local, remote, status
+        self.conn_tree = Gtk.TreeView(model=self.conn_store)
+        for i, (title, width) in enumerate([("Process", 150), ("Local", 200), ("Remote", 200), ("Status", 100)]):
+            renderer = Gtk.CellRendererText()
+            col = Gtk.TreeViewColumn(title, renderer, text=i)
+            col.set_resizable(True)
+            col.set_min_width(width)
+            col.set_sort_column_id(i)
+            self.conn_tree.append_column(col)
+
+        sw = make_scrolled(self.conn_tree)
+        sw.set_size_request(-1, 280)
+        self.box.pack_start(sw, True, True, 0)
+
+        # Blocked IPs
+        sep = Gtk.Separator()
+        self.box.pack_start(sep, False, False, 4)
+        self.box.pack_start(make_section("Blocked IPs"), False, False, 0)
+
+        blocked_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.blocked_entry = Gtk.Entry()
+        self.blocked_entry.set_placeholder_text("IP to block...")
+        self.blocked_entry.set_hexpand(True)
+        blocked_row.pack_start(self.blocked_entry, True, True, 0)
+
+        btn_add = Gtk.Button(label="Block")
+        btn_add.get_style_context().add_class("destructive-action")
+        btn_add.connect("clicked", self._add_blocked)
+        blocked_row.pack_start(btn_add, False, False, 0)
+
+        btn_rm = Gtk.Button(label="Unblock")
+        btn_rm.connect("clicked", self._remove_blocked)
+        blocked_row.pack_start(btn_rm, False, False, 0)
+
+        self.box.pack_start(blocked_row, False, False, 0)
+
+        self.blocked_store = Gtk.ListStore(str)
+        self.blocked_tree = Gtk.TreeView(model=self.blocked_store)
+        col = Gtk.TreeViewColumn("IP Address", Gtk.CellRendererText(), text=0)
+        self.blocked_tree.append_column(col)
+        sw2 = make_scrolled(self.blocked_tree)
+        sw2.set_size_request(-1, 120)
+        self.box.pack_start(sw2, False, False, 0)
+
+        self._refresh_blocked_list()
+
+    def _refresh_blocked_list(self):
+        self.blocked_store.clear()
+        for ip in sorted(self.blocked_ips):
+            self.blocked_store.append([ip])
+
+    def _update_fw_status(self):
+        if self.firewall:
+            self.lbl_fw_status.set_text(self.firewall.get_status())
+        else:
+            self.lbl_fw_status.set_text("Firewall: not available")
+
+    def _add_blocked(self, _btn):
+        ip = self.blocked_entry.get_text().strip()
+        if not ip:
+            return
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            self.blocked_entry.set_text("")
+            return
+        self.blocked_ips.add(ip)
+        if self.firewall:
+            self.firewall.block_ip(ip)
+        self._save_blocked()
+        self._refresh_blocked_list()
+        self._update_fw_status()
+        self.blocked_entry.set_text("")
+
+    def _remove_blocked(self, _btn):
+        sel = self.blocked_tree.get_selection()
+        model, it = sel.get_selected()
+        if it:
+            ip = model[it][0]
+            self.blocked_ips.discard(ip)
+            if self.firewall:
+                self.firewall.unblock_ip(ip)
+            self._save_blocked()
+            self._refresh_blocked_list()
+            self._update_fw_status()
+
+    def _save_blocked(self):
+        try:
+            BLOCKED_IPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            BLOCKED_IPS_FILE.write_text("\n".join(sorted(self.blocked_ips)) + "\n")
+        except Exception:
+            pass
+
+    def update(self):
+        try:
+            self._update_inner()
+        except Exception as e:
+            log_alert(f"network update error: {e}")
+
+    def _update_inner(self):
+        # Bandwidth
+        net = psutil.net_io_counters()
+        self.lbl_bandwidth.set_text(
+            f"Total Sent: {fmt_bytes(net.bytes_sent)}  |  Total Received: {fmt_bytes(net.bytes_recv)}"
+        )
+
+        # Connections
+        self.conn_store.clear()
+        seen = set()
+        for c in psutil.net_connections(kind='inet'):
+            if not c.raddr:
+                continue
+            remote = f"{c.raddr.ip}:{c.raddr.port}"
+            local = f"{c.laddr.ip}:{c.laddr.port}" if c.laddr else "?"
+            key = (c.pid, remote)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                name = psutil.Process(c.pid).name() if c.pid else "?"
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                name = "?"
+            status = c.status
+            if c.raddr.ip in self.blocked_ips:
+                status += " [BLOCKED]"
+            self.conn_store.append([name, local, remote, status])
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 4: Disk
+# ──────────────────────────────────────────────────────────────────────
+
+class DiskTab:
+    def __init__(self):
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.box.set_margin_start(12)
+        self.box.set_margin_end(12)
+        self.box.set_margin_top(8)
+
+        # Disk mount bars
+        self.box.pack_start(make_section("Mount Points"), False, False, 0)
+        self.disk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.box.pack_start(self.disk_box, False, False, 0)
+
+        # Large file finder
+        sep = Gtk.Separator()
+        self.box.pack_start(sep, False, False, 4)
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_row.pack_start(make_section("Large Files (>50 MB in ~/)"), True, True, 0)
+        self.btn_scan = Gtk.Button(label="Scan")
+        self.btn_scan.get_style_context().add_class("suggested-action")
+        self.btn_scan.connect("clicked", self._start_scan)
+        hdr_row.pack_end(self.btn_scan, False, False, 0)
+        self.box.pack_start(hdr_row, False, False, 0)
+
+        self.lbl_scan_status = make_label("Click Scan to find large files", css_class="dim")
+        self.box.pack_start(self.lbl_scan_status, False, False, 0)
+
+        self.large_store = Gtk.ListStore(str, str)  # size, path
+        self.large_tree = Gtk.TreeView(model=self.large_store)
+        col_sz = Gtk.TreeViewColumn("Size", Gtk.CellRendererText(), text=0)
+        col_sz.set_min_width(100)
+        col_pth = Gtk.TreeViewColumn("Path", Gtk.CellRendererText(), text=1)
+        col_pth.set_min_width(400)
+        self.large_tree.append_column(col_sz)
+        self.large_tree.append_column(col_pth)
+        sw = make_scrolled(self.large_tree)
+        sw.set_size_request(-1, 200)
+        self.box.pack_start(sw, True, True, 0)
+
+        # Quick cleanup
+        sep2 = Gtk.Separator()
+        self.box.pack_start(sep2, False, False, 4)
+        self.box.pack_start(make_section("Quick Cleanup"), False, False, 0)
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_trash = Gtk.Button(label="Empty Trash")
+        btn_trash.connect("clicked", self._empty_trash)
+        btn_row.pack_start(btn_trash, False, False, 0)
+        btn_apt = Gtk.Button(label="Clear APT Cache")
+        btn_apt.connect("clicked", self._clear_apt)
+        btn_row.pack_start(btn_apt, False, False, 0)
+        self.lbl_cleanup = make_label("", css_class="dim")
+        btn_row.pack_start(self.lbl_cleanup, True, True, 0)
+        self.box.pack_start(btn_row, False, False, 0)
+
+        self._scan_running = False
+        self._refresh_disks()
+
+    def _refresh_disks(self):
+        for child in self.disk_box.get_children():
+            self.disk_box.remove(child)
+            child.destroy()
+        real_parts = [
+            p for p in psutil.disk_partitions(all=False)
+            if p.fstype and not p.mountpoint.startswith(("/snap", "/boot/efi"))
+        ]
+        for p in real_parts:
+            try:
+                u = psutil.disk_usage(p.mountpoint)
+            except OSError:
+                continue
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = make_label(f"{p.mountpoint} ({p.fstype})", mono=True)
+            lbl.set_size_request(180, -1)
+            pb = Gtk.ProgressBar()
+            pb.set_hexpand(True)
+            frac = u.percent / 100
+            set_pbar(pb, frac, f"{fmt_bytes(u.used)} / {fmt_bytes(u.total)}  ({u.percent:.0f}%)")
+            row.pack_start(lbl, False, False, 0)
+            row.pack_start(pb, True, True, 0)
+            row.show_all()
+            self.disk_box.pack_start(row, False, False, 0)
+
+    def update(self):
+        self._refresh_disks()
+
+    def _start_scan(self, _btn):
+        if self._scan_running:
+            return
+        self._scan_running = True
+        self.btn_scan.set_sensitive(False)
+        self.lbl_scan_status.set_text("Scanning...")
+        self.large_store.clear()
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_worker(self):
+        large_files = []
+        home = Path.home()
+        threshold = 50 * 1024 * 1024  # 50 MB
+        try:
+            for root, dirs, files in os.walk(home, followlinks=False):
+                # Skip hidden dirs and common caches
+                dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('node_modules', '__pycache__', '.cache')]
+                for f in files:
+                    try:
+                        fp = os.path.join(root, f)
+                        sz = os.path.getsize(fp)
+                        if sz >= threshold:
+                            large_files.append((sz, fp))
+                    except (OSError, PermissionError):
+                        pass
+        except Exception:
+            pass
+        large_files.sort(reverse=True)
+        top20 = large_files[:20]
+        GLib.idle_add(self._scan_done, top20)
+
+    def _scan_done(self, results):
+        self.large_store.clear()
+        for sz, path in results:
+            self.large_store.append([fmt_bytes(sz), path])
+        self.lbl_scan_status.set_text(f"Found {len(results)} large files")
+        self.btn_scan.set_sensitive(True)
+        self._scan_running = False
+
+    def _get_toplevel(self):
+        w = self.box.get_toplevel()
+        return w if isinstance(w, Gtk.Window) else None
+
+    def _empty_trash(self, _btn):
+        trash = Path.home() / ".local/share/Trash"
+        if not trash.exists():
+            self.lbl_cleanup.set_text("No trash found")
+            return
+        if not confirm_dialog(self._get_toplevel(),
+                              "Empty Trash",
+                              "Permanently delete all files in Trash?"):
+            return
+        subprocess.Popen(["rm", "-rf", str(trash / "files"), str(trash / "info")])
+        self.lbl_cleanup.set_text("Trash emptied")
+
+    def _clear_apt(self, _btn):
+        subprocess.Popen(["pkexec", "apt-get", "clean"])
+        self.lbl_cleanup.set_text("APT cache clearing...")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 5: Quick Actions
+# ──────────────────────────────────────────────────────────────────────
+
+class QuickActionsTab:
+    def __init__(self, processes_tab):
+        self.processes_tab = processes_tab
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.box.set_margin_start(16)
+        self.box.set_margin_end(16)
+        self.box.set_margin_top(12)
+
+        # System info
+        info_card = card_box()
+        info_card.pack_start(make_section("System Info"), False, False, 0)
+        uname = os.uname()
+        self.lbl_kernel = make_label(f"Kernel: {uname.sysname} {uname.release}", mono=True)
+        self.lbl_hostname = make_label(f"Hostname: {uname.nodename}", mono=True)
+        self.lbl_arch = make_label(f"Arch: {uname.machine}", mono=True)
+        de = os.environ.get("XDG_CURRENT_DESKTOP", os.environ.get("DESKTOP_SESSION", "unknown"))
+        self.lbl_de = make_label(f"Desktop: {de}", mono=True)
+        for lbl in (self.lbl_kernel, self.lbl_hostname, self.lbl_arch, self.lbl_de):
+            info_card.pack_start(lbl, False, False, 0)
+        self.box.pack_start(info_card, False, False, 0)
+
+        # Quick actions
+        actions_card = card_box()
+        actions_card.pack_start(make_section("Quick Actions"), False, False, 0)
+        actions_grid = Gtk.Grid()
+        actions_grid.set_column_spacing(10)
+        actions_grid.set_row_spacing(8)
+        actions_grid.set_column_homogeneous(True)
+
+        actions = [
+            ("Flush DNS", self._flush_dns),
+            ("Clear RAM Cache", self._clear_ram),
+            ("Restart Network", self._restart_network),
+            ("Check Updates", self._check_updates),
+            ("Open Terminal", self._open_terminal),
+            ("System Monitor", self._open_sysmon),
+            ("Kill Zombies", self._kill_zombies),
+        ]
+        for i, (label, cb) in enumerate(actions):
+            btn = Gtk.Button(label=label)
+            btn.connect("clicked", cb)
+            r, c = divmod(i, 3)
+            actions_grid.attach(btn, c, r, 1, 1)
+
+        actions_card.pack_start(actions_grid, False, False, 0)
+        self.box.pack_start(actions_card, False, False, 0)
+
+        # Quick kill
+        kill_card = card_box()
+        kill_card.pack_start(make_section("Quick Process Kill"), False, False, 0)
+        kill_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.kill_entry = Gtk.Entry()
+        self.kill_entry.set_placeholder_text("Process name to kill...")
+        self.kill_entry.set_hexpand(True)
+        self.kill_entry.connect("activate", self._do_kill)
+        kill_row.pack_start(self.kill_entry, True, True, 0)
+        btn_kill = Gtk.Button(label="Kill")
+        btn_kill.get_style_context().add_class("destructive-action")
+        btn_kill.connect("clicked", self._do_kill)
+        kill_row.pack_start(btn_kill, False, False, 0)
+        kill_card.pack_start(kill_row, False, False, 0)
+        self.lbl_kill_result = make_label("", css_class="dim")
+        kill_card.pack_start(self.lbl_kill_result, False, False, 0)
+        self.box.pack_start(kill_card, False, False, 0)
+
+        # Action result
+        self.lbl_result = make_label("", css_class="dim")
+        self.box.pack_start(self.lbl_result, False, False, 0)
+
+    def focus_kill(self):
+        self.kill_entry.grab_focus()
+
+    def _set_result(self, text):
+        self.lbl_result.set_text(text)
+
+    def _flush_dns(self, _btn):
+        subprocess.Popen(["pkexec", "systemd-resolve", "--flush-caches"])
+        self._set_result("DNS cache flushed")
+
+    def _clear_ram(self, _btn):
+        subprocess.Popen(["pkexec", "sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches"])
+        self._set_result("RAM cache cleared")
+
+    def _restart_network(self, _btn):
+        subprocess.Popen(["pkexec", "systemctl", "restart", "NetworkManager"])
+        self._set_result("NetworkManager restarting...")
+
+    def _check_updates(self, _btn):
+        self._set_result("Checking for updates...")
+        subprocess.Popen(["pkexec", "apt-get", "update"])
+
+    def _open_terminal(self, _btn):
+        for term in ("gnome-terminal", "konsole", "xfce4-terminal", "xterm"):
+            if os.path.isfile(f"/usr/bin/{term}"):
+                subprocess.Popen([term])
+                return
+        self._set_result("No terminal emulator found")
+
+    def _open_sysmon(self, _btn):
+        subprocess.Popen(["gnome-system-monitor"])
+
+    def _kill_zombies(self, _btn):
+        """Kill parent processes that have spawned zombie children."""
+        zombies_by_parent = collections.Counter()
+        for p in psutil.process_iter(['pid', 'ppid', 'status']):
+            try:
+                if p.info.get('status') == psutil.STATUS_ZOMBIE:
+                    ppid = p.info.get('ppid', 0)
+                    if ppid and ppid > 1:
+                        zombies_by_parent[ppid] += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        if not zombies_by_parent:
+            self._set_result("No zombies found")
+            return
+
+        # Build description of parents to kill
+        parent_descs = []
+        for ppid, count in sorted(zombies_by_parent.items(), key=lambda x: -x[1]):
+            try:
+                pname = psutil.Process(ppid).name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pname = f"PID {ppid}"
+            parent_descs.append(f"{pname} (PID {ppid}): {count} zombies")
+
+        desc_text = "\n".join(parent_descs)
+        total = sum(zombies_by_parent.values())
+        if not confirm_dialog(
+            self._get_toplevel(),
+            f"Kill {len(zombies_by_parent)} parent(s) of {total} zombies?",
+            f"Will SIGTERM these parent processes:\n{desc_text}",
+        ):
+            return
+
+        results = []
+        for ppid in zombies_by_parent:
+            try:
+                pname = psutil.Process(ppid).name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pname = f"PID {ppid}"
+            count = zombies_by_parent[ppid]
+            try:
+                os.kill(ppid, signal.SIGTERM)
+                results.append(f"Killed {pname} ({count} zombies)")
+            except PermissionError:
+                try:
+                    subprocess.Popen(
+                        ["pkexec", "kill", "-TERM", str(ppid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    results.append(f"Killed {pname} ({count} zombies) [elevated]")
+                except Exception:
+                    results.append(f"Failed: {pname} (permission denied)")
+            except ProcessLookupError:
+                results.append(f"{pname} already gone")
+        self._set_result("; ".join(results))
+
+    def _get_toplevel(self):
+        w = self.box.get_toplevel()
+        return w if isinstance(w, Gtk.Window) else None
+
+    def _do_kill(self, _widget):
+        name = self.kill_entry.get_text().strip()
+        if not name:
+            return
+        if not confirm_dialog(self._get_toplevel(),
+                              "Quick Kill",
+                              f"Kill all processes matching '{name}'?"):
+            return
+        killed = self.processes_tab.kill_by_name(name)
+        self.lbl_kill_result.set_text(f"Killed {killed} process(es) matching '{name}'")
+        self.kill_entry.set_text("")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 6: Alerts
+# ──────────────────────────────────────────────────────────────────────
+
+class AlertsTab:
+    def __init__(self, alerts_ref):
+        self.alerts = alerts_ref  # shared list
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.box.set_margin_start(8)
+        self.box.set_margin_end(8)
+        self.box.set_margin_top(8)
+
+        # Controls
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.filter_combo = Gtk.ComboBoxText()
+        self.filter_combo.append("all", "All Severities")
+        self.filter_combo.append("critical", "Critical")
+        self.filter_combo.append("warning", "Warning")
+        self.filter_combo.append("info", "Info")
+        self.filter_combo.set_active(0)
+        self.filter_combo.connect("changed", lambda _: self.refresh())
+        ctrl_row.pack_start(self.filter_combo, False, False, 0)
+
+        self.lbl_count = make_label("0 alerts")
+        ctrl_row.pack_start(self.lbl_count, True, True, 0)
+
+        btn_clear = Gtk.Button(label="Clear All")
+        btn_clear.get_style_context().add_class("destructive-action")
+        btn_clear.connect("clicked", self._clear_all)
+        ctrl_row.pack_end(btn_clear, False, False, 0)
+
+        btn_export = Gtk.Button(label="Export Log")
+        btn_export.connect("clicked", self._export_log)
+        ctrl_row.pack_end(btn_export, False, False, 0)
+
+        self.box.pack_start(ctrl_row, False, False, 0)
+
+        # Alert list
+        self.alert_store = Gtk.ListStore(str, str, str, str)  # time, severity, process, details
+        self.alert_tree = Gtk.TreeView(model=self.alert_store)
+        for i, (title, width) in enumerate([("Time", 160), ("Severity", 80), ("Process", 150), ("Details", 350)]):
+            renderer = Gtk.CellRendererText()
+            col = Gtk.TreeViewColumn(title, renderer, text=i)
+            col.set_resizable(True)
+            col.set_min_width(width)
+            self.alert_tree.append_column(col)
+
+        sw = make_scrolled(self.alert_tree)
+        self.box.pack_start(sw, True, True, 0)
+
+    def refresh(self):
+        self.alert_store.clear()
+        active_id = self.filter_combo.get_active_id()
+        for a in reversed(self.alerts):
+            severity = self._classify(a)
+            if active_id != "all" and severity != active_id:
+                continue
+            time_str = a.get('time', '?')[:19]
+            name = f"{a.get('name', '?')} (PID {a.get('pid', '?')})"
+            details = ", ".join(a.get('threats', []))
+            self.alert_store.append([time_str, severity, name, details])
+        self.lbl_count.set_text(f"{len(self.alerts)} alert(s)")
+
+    def _classify(self, alert):
+        # Use new severity field if present, fall back to heuristic
+        if "severity" in alert:
+            return alert["severity"]
+        threats = " ".join(alert.get('threats', []))
+        if "blocked IP" in threats or "suspicious" in threats:
+            return "critical"
+        if "high CPU" in threats:
+            return "warning"
+        return "info"
+
+    def _clear_all(self, _btn):
+        w = self.box.get_toplevel()
+        parent = w if isinstance(w, Gtk.Window) else None
+        if not confirm_dialog(parent, "Clear Alerts",
+                              f"Remove all {len(self.alerts)} alerts?"):
+            return
+        self.alerts.clear()
+        self.refresh()
+
+    def _export_log(self, _btn):
+        dialog = Gtk.FileChooserDialog(
+            title="Export Alerts Log",
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_SAVE, Gtk.ResponseType.ACCEPT,
+        )
+        dialog.set_current_name("flowguard-alerts.log")
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            try:
+                with open(path, 'w') as f:
+                    for a in self.alerts:
+                        f.write(json.dumps(a) + "\n")
+            except Exception:
+                pass
+        dialog.destroy()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tab 7: Settings
+# ──────────────────────────────────────────────────────────────────────
+
+class SettingsTab:
+    def __init__(self, settings):
+        self.settings = settings
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.box.set_margin_start(16)
+        self.box.set_margin_end(16)
+        self.box.set_margin_top(12)
+        self.box.set_margin_bottom(12)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sw.add(inner)
+        self.box.pack_start(sw, True, True, 0)
+
+        # ---- Thresholds ----
+        thresh_card = card_box()
+        thresh_card.pack_start(make_section("Alert Thresholds"), False, False, 0)
+
+        # CPU threshold slider
+        cpu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cpu_row.pack_start(make_label("CPU Warning %:", mono=True), False, False, 0)
+        self.cpu_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 50, 100, 5)
+        self.cpu_scale.set_value(settings.get("cpu_warn"))
+        self.cpu_scale.set_hexpand(True)
+        self.cpu_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        cpu_row.pack_start(self.cpu_scale, True, True, 0)
+        thresh_card.pack_start(cpu_row, False, False, 0)
+
+        # RAM threshold slider
+        ram_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ram_row.pack_start(make_label("RAM Warning %:", mono=True), False, False, 0)
+        self.ram_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 50, 100, 5)
+        self.ram_scale.set_value(settings.get("ram_warn"))
+        self.ram_scale.set_hexpand(True)
+        self.ram_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        ram_row.pack_start(self.ram_scale, True, True, 0)
+        thresh_card.pack_start(ram_row, False, False, 0)
+
+        # Scan interval slider
+        scan_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        scan_row.pack_start(make_label("Scan interval (s):", mono=True), False, False, 0)
+        self.scan_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 120, 5)
+        self.scan_scale.set_value(settings.get("deep_scan_interval"))
+        self.scan_scale.set_hexpand(True)
+        self.scan_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        scan_row.pack_start(self.scan_scale, True, True, 0)
+        thresh_card.pack_start(scan_row, False, False, 0)
+
+        # CPU spike window
+        spike_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        spike_row.pack_start(make_label("CPU spike window:", mono=True), False, False, 0)
+        self.spike_spin = Gtk.SpinButton.new_with_range(2, 20, 1)
+        self.spike_spin.set_value(settings.get("cpu_spike_window"))
+        spike_row.pack_start(self.spike_spin, False, False, 0)
+        spike_row.pack_start(make_label("consecutive scans", css_class="dim"), False, False, 0)
+        thresh_card.pack_start(spike_row, False, False, 0)
+
+        inner.pack_start(thresh_card, False, False, 0)
+
+        # ---- General ----
+        gen_card = card_box()
+        gen_card.pack_start(make_section("General"), False, False, 0)
+
+        # Notifications toggle
+        notif_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        notif_row.pack_start(make_label("Desktop notifications:", mono=True), False, False, 0)
+        self.notif_switch = Gtk.Switch()
+        self.notif_switch.set_active(settings.get("notifications_enabled"))
+        notif_row.pack_start(self.notif_switch, False, False, 0)
+        gen_card.pack_start(notif_row, False, False, 0)
+
+        # Firewall mode
+        fw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        fw_row.pack_start(make_label("Firewall mode:", mono=True), False, False, 0)
+        self.fw_combo = Gtk.ComboBoxText()
+        self.fw_combo.append("ui_only", "UI Only (label connections)")
+        self.fw_combo.append("enforced", "Firewall Enforced (DROP rules)")
+        self.fw_combo.set_active_id(settings.get("firewall_mode"))
+        fw_row.pack_start(self.fw_combo, False, False, 0)
+        gen_card.pack_start(fw_row, False, False, 0)
+
+        # Max alerts in memory
+        alerts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        alerts_row.pack_start(make_label("Max alerts in memory:", mono=True), False, False, 0)
+        self.alerts_spin = Gtk.SpinButton.new_with_range(50, 5000, 50)
+        self.alerts_spin.set_value(settings.get("max_alerts_memory"))
+        alerts_row.pack_start(self.alerts_spin, False, False, 0)
+        gen_card.pack_start(alerts_row, False, False, 0)
+
+        inner.pack_start(gen_card, False, False, 0)
+
+        # ---- Log Management ----
+        log_card = card_box()
+        log_card.pack_start(make_section("Log Management"), False, False, 0)
+
+        self.lbl_log_size = make_label("Log size: --", mono=True)
+        log_card.pack_start(self.lbl_log_size, False, False, 0)
+        self._refresh_log_size()
+
+        log_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_rotate = Gtk.Button(label="Rotate Log Now")
+        btn_rotate.connect("clicked", self._rotate_log)
+        log_btn_row.pack_start(btn_rotate, False, False, 0)
+        log_card.pack_start(log_btn_row, False, False, 0)
+
+        inner.pack_start(log_card, False, False, 0)
+
+        # ---- Whitelist ----
+        wl_card = card_box()
+        wl_card.pack_start(make_section("Process Whitelist"), False, False, 0)
+
+        self.wl_store = Gtk.ListStore(str)
+        for name in sorted(settings.whitelist):
+            self.wl_store.append([name])
+        self.wl_tree = Gtk.TreeView(model=self.wl_store)
+        col = Gtk.TreeViewColumn("Process Name", Gtk.CellRendererText(), text=0)
+        col.set_sort_column_id(0)
+        self.wl_tree.append_column(col)
+        wl_sw = make_scrolled(self.wl_tree)
+        wl_sw.set_size_request(-1, 150)
+        wl_card.pack_start(wl_sw, False, False, 0)
+
+        wl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.wl_entry = Gtk.Entry()
+        self.wl_entry.set_placeholder_text("Process name to whitelist...")
+        self.wl_entry.set_hexpand(True)
+        wl_row.pack_start(self.wl_entry, True, True, 0)
+        btn_add = Gtk.Button(label="Add")
+        btn_add.get_style_context().add_class("suggested-action")
+        btn_add.connect("clicked", self._add_whitelist)
+        wl_row.pack_start(btn_add, False, False, 0)
+        btn_rm = Gtk.Button(label="Remove")
+        btn_rm.get_style_context().add_class("destructive-action")
+        btn_rm.connect("clicked", self._remove_whitelist)
+        wl_row.pack_start(btn_rm, False, False, 0)
+        wl_card.pack_start(wl_row, False, False, 0)
+
+        inner.pack_start(wl_card, False, False, 0)
+
+        # ---- Keyboard Shortcuts ----
+        kb_card = card_box()
+        kb_card.pack_start(make_section("Keyboard Shortcuts"), False, False, 0)
+        shortcuts = [
+            ("1-7", "Switch tabs"),
+            ("Ctrl+F", "Search processes"),
+            ("Ctrl+K", "Quick kill"),
+            ("Escape", "Hide to tray"),
+            ("Ctrl+Q", "Quit"),
+        ]
+        for key, desc in shortcuts:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            klbl = make_label(f"  {key:<12}", mono=True)
+            klbl.set_size_request(120, -1)
+            row.pack_start(klbl, False, False, 0)
+            row.pack_start(make_label(desc, css_class="dim"), False, False, 0)
+            kb_card.pack_start(row, False, False, 0)
+        inner.pack_start(kb_card, False, False, 0)
+
+        # ---- Save button ----
+        btn_save = Gtk.Button(label="Save Settings")
+        btn_save.get_style_context().add_class("suggested-action")
+        btn_save.connect("clicked", self._save)
+        self.lbl_status = make_label("", css_class="dim")
+        save_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        save_row.set_margin_top(8)
+        save_row.pack_start(btn_save, False, False, 0)
+        save_row.pack_start(self.lbl_status, True, True, 0)
+        inner.pack_start(save_row, False, False, 0)
+
+    def _refresh_log_size(self):
+        try:
+            if LOG_FILE.exists():
+                sz = LOG_FILE.stat().st_size
+                self.lbl_log_size.set_text(f"Log size: {fmt_bytes(sz)}")
+            else:
+                self.lbl_log_size.set_text("Log size: 0 B")
+        except Exception:
+            self.lbl_log_size.set_text("Log size: unknown")
+
+    def _rotate_log(self, _btn):
+        try:
+            if LOG_FILE.exists():
+                backup = LOG_FILE.with_suffix(".log.1")
+                if backup.exists():
+                    backup.unlink()
+                LOG_FILE.rename(backup)
+                self.lbl_status.set_text("Log rotated")
+            else:
+                self.lbl_status.set_text("No log file to rotate")
+        except Exception as e:
+            self.lbl_status.set_text(f"Error: {e}")
+        self._refresh_log_size()
+
+    def _add_whitelist(self, _btn):
+        name = self.wl_entry.get_text().strip()
+        if name:
+            wl = self.settings.whitelist
+            wl.add(name)
+            self.settings.whitelist = wl
+            self.wl_store.append([name])
+            self.wl_entry.set_text("")
+
+    def _remove_whitelist(self, _btn):
+        sel = self.wl_tree.get_selection()
+        model, it = sel.get_selected()
+        if it:
+            name = model[it][0]
+            wl = self.settings.whitelist
+            wl.discard(name)
+            self.settings.whitelist = wl
+            model.remove(it)
+
+    def _save(self, _btn):
+        self.settings.set("cpu_warn", int(self.cpu_scale.get_value()))
+        self.settings.set("ram_warn", int(self.ram_scale.get_value()))
+        self.settings.set("deep_scan_interval", int(self.scan_scale.get_value()))
+        self.settings.set("cpu_spike_window", int(self.spike_spin.get_value()))
+        self.settings.set("notifications_enabled", self.notif_switch.get_active())
+        self.settings.set("firewall_mode", self.fw_combo.get_active_id() or "ui_only")
+        self.settings.set("max_alerts_memory", int(self.alerts_spin.get_value()))
+        self.settings.save()
+        self.lbl_status.set_text("Settings saved")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Main Window
+# ──────────────────────────────────────────────────────────────────────
+
+class FlowGuardWindow(Gtk.Window):
+    def __init__(self, blocked_ips, alerts, settings, firewall=None):
+        super().__init__()
+        self.blocked_ips = blocked_ips
+        self.alerts = alerts
+        self.settings = settings
+        self.firewall = firewall
+
+        # Window setup
+        self.set_title(APP_TITLE)
+        self.set_default_size(DEFAULT_WIN_W, DEFAULT_WIN_H)
+        self.set_icon_name("utilities-system-monitor")
+
+        # Header bar
+        hbar = Gtk.HeaderBar()
+        hbar.set_show_close_button(True)
+        hbar.set_title(APP_TITLE)
+        hbar.set_subtitle("System Management")
+        self.set_titlebar(hbar)
+
+        # Load window position
+        self._load_window_state()
+
+        # Main layout
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        main_box.get_style_context().add_class("main-box")
+        self.add(main_box)
+
+        # Notebook (tabs)
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_tab_pos(Gtk.PositionType.TOP)
+        main_box.pack_start(self.notebook, True, True, 0)
+
+        # Build tabs
+        self.dashboard = DashboardTab()
+        self.processes = ProcessesTab()
+        self.network = NetworkTab(blocked_ips, firewall=firewall)
+        self.disk = DiskTab()
+        self.quick_actions = QuickActionsTab(self.processes)
+        self.alerts_tab = AlertsTab(alerts)
+        self.settings_tab = SettingsTab(settings)
+
+        tabs = [
+            (self.dashboard.box, "Dashboard"),
+            (self.processes.box, "Processes"),
+            (self.network.box, "Network"),
+            (self.disk.box, "Disk"),
+            (self.quick_actions.box, "Actions"),
+            (self.alerts_tab.box, "Alerts"),
+            (self.settings_tab.box, "Settings"),
+        ]
+        for widget, label in tabs:
+            self.notebook.append_page(widget, Gtk.Label(label=label))
+
+        # Connect signals
+        self.connect("delete-event", self._on_delete)
+        self.connect("key-press-event", self._on_key_press)
+        self.notebook.connect("switch-page", self._on_tab_switch)
+
+        # Timers (only active tab polls in detail)
+        self._active_tab = 0
+        self._timer_dashboard = GLib.timeout_add(POLL_DASHBOARD_MS, self._poll_dashboard)
+        self._timer_processes = GLib.timeout_add(POLL_PROCESSES_MS, self._poll_processes)
+        self._timer_network = GLib.timeout_add(POLL_NETWORK_MS, self._poll_network)
+
+        # Initial data load
+        GLib.idle_add(self._initial_load)
+
+    def _initial_load(self):
+        self.dashboard.update()
+        return False
+
+    def _on_tab_switch(self, notebook, page, page_num):
+        self._active_tab = page_num
+        # Refresh immediately when switching
+        if page_num == 0:
+            self.dashboard.update()
+        elif page_num == 1:
+            self.processes.update()
+        elif page_num == 2:
+            self.network.update()
+        elif page_num == 3:
+            self.disk.update()
+        elif page_num == 5:
+            self.alerts_tab.refresh()
+
+    def _poll_dashboard(self):
+        if self._active_tab == 0 and self.get_visible():
+            self.dashboard.update()
+        return True
+
+    def _poll_processes(self):
+        if self._active_tab == 1 and self.get_visible():
+            self.processes.update()
+        return True
+
+    def _poll_network(self):
+        if self._active_tab == 2 and self.get_visible():
+            self.network.update()
+        return True
+
+    def _on_delete(self, widget, event):
+        self._save_window_state()
+        self.hide()
+        return True  # prevent destroy, hide to tray
+
+    def _on_key_press(self, widget, event):
+        keyval = event.keyval
+        state = event.state & Gtk.accelerator_get_default_mod_mask()
+        ctrl = state & Gdk.ModifierType.CONTROL_MASK
+
+        # Escape → hide to tray
+        if keyval == Gdk.KEY_Escape:
+            self._save_window_state()
+            self.hide()
+            return True
+
+        # Ctrl+Q → quit
+        if ctrl and keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+            self._save_window_state()
+            Gtk.main_quit()
+            return True
+
+        # Ctrl+F → focus search in processes tab
+        if ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.notebook.set_current_page(1)
+            self.processes.focus_search()
+            return True
+
+        # Ctrl+K → focus quick kill
+        if ctrl and keyval in (Gdk.KEY_k, Gdk.KEY_K):
+            self.notebook.set_current_page(4)
+            self.quick_actions.focus_kill()
+            return True
+
+        # Number keys 1-7 → switch tabs
+        if not ctrl:
+            tab_map = {
+                Gdk.KEY_1: 0, Gdk.KEY_2: 1, Gdk.KEY_3: 2,
+                Gdk.KEY_4: 3, Gdk.KEY_5: 4, Gdk.KEY_6: 5,
+                Gdk.KEY_7: 6,
+            }
+            if keyval in tab_map:
+                self.notebook.set_current_page(tab_map[keyval])
+                return True
+
+        return False
+
+    def _load_window_state(self):
+        try:
+            if WINDOW_STATE_FILE.exists():
+                state = json.loads(WINDOW_STATE_FILE.read_text())
+                self.move(state.get('x', 100), state.get('y', 100))
+                self.resize(state.get('w', DEFAULT_WIN_W), state.get('h', DEFAULT_WIN_H))
+        except Exception:
+            pass
+
+    def _save_window_state(self):
+        try:
+            WINDOW_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            pos = self.get_position()
+            sz = self.get_size()
+            state = {'x': pos.root_x, 'y': pos.root_y, 'w': sz.width, 'h': sz.height}
+            WINDOW_STATE_FILE.write_text(json.dumps(state))
+        except Exception:
+            pass
+
+    def toggle_visible(self):
+        if self.get_visible():
+            self._save_window_state()
+            self.hide()
+        else:
+            self.show_all()
+            self.present()
+            self._on_tab_switch(self.notebook, None, self.notebook.get_current_page())
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tray Indicator
+# ──────────────────────────────────────────────────────────────────────
+
+class FlowGuardIndicator:
+    def __init__(self):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+        # Settings
+        self.settings = Settings()
+
+        # Migrate from sysguard
+        self._migrate()
+
+        # Load blocked IPs
+        self.blocked_ips = set()
+        self._load_blocked_ips()
+
+        # Firewall manager
+        self.firewall = FirewallManager(self.settings)
+
+        # Alerts (shared with window)
+        self.alerts = []
+        self.last_deep_scan = 0
+
+        # Threat engine
+        self.threat_engine = ThreatEngine(self.settings, self.blocked_ips)
+
+        # Indicator
+        self.indicator = AppIndicator3.Indicator.new(
+            APP_ID,
+            "utilities-system-monitor",
+            AppIndicator3.IndicatorCategory.SYSTEM_SERVICES,
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title(APP_TITLE)
+
+        # Menu
+        self.menu = Gtk.Menu()
+
+        self.item_cpu = Gtk.MenuItem(label="CPU: ...")
+        self.item_cpu.set_sensitive(False)
+        self.menu.append(self.item_cpu)
+
+        self.item_ram = Gtk.MenuItem(label="RAM: ...")
+        self.item_ram.set_sensitive(False)
+        self.menu.append(self.item_ram)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        item_show = Gtk.MenuItem(label="Open FlowGuard")
+        item_show.connect("activate", self._toggle_window)
+        self.menu.append(item_show)
+
+        item_scan = Gtk.MenuItem(label="Scan now")
+        item_scan.connect("activate", lambda _: self._deep_scan())
+        self.menu.append(item_scan)
+
+        item_quickfix = Gtk.MenuItem(label="Quick Fix")
+        item_quickfix.connect("activate", self._quick_fix)
+        self.menu.append(item_quickfix)
+
+        self.item_alerts = Gtk.MenuItem(label="No alerts")
+        self.item_alerts.set_sensitive(False)
+        self.menu.append(self.item_alerts)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        item_quit = Gtk.MenuItem(label="Quit")
+        item_quit.connect("activate", self._quit)
+        self.menu.append(item_quit)
+
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
+
+        # Force dark theme on tray menu (system theme may override app CSS)
+        menu_css = Gtk.CssProvider()
+        menu_css.load_from_data(b"""
+            menu { background-color: #1e1e2e; color: #cdd6f4; border: 1px solid #313244; }
+            menu menuitem { color: #cdd6f4; padding: 4px 12px; }
+            menu menuitem:hover { background-color: #313244; color: #cdd6f4; }
+            menu menuitem:disabled { color: #6c7086; }
+            menu separator { background-color: #313244; min-height: 1px; }
+        """)
+        self.menu.get_style_context().add_provider(
+            menu_css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
+
+        # Build window (hidden)
+        self.window = FlowGuardWindow(self.blocked_ips, self.alerts,
+                                       self.settings, self.firewall)
+
+        # Start polling
+        GLib.timeout_add(POLL_TRAY_MS, self._update_tray)
+        GLib.timeout_add(2000, lambda: (self._deep_scan(), False)[-1])
+
+    def _migrate(self):
+        """Migrate data from sysguard if available."""
+        if OLD_DATA_DIR.exists() and not BLOCKED_IPS_FILE.exists():
+            old_ips = OLD_DATA_DIR / "blocked_ips.txt"
+            if old_ips.exists():
+                try:
+                    BLOCKED_IPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    BLOCKED_IPS_FILE.write_text(old_ips.read_text())
+                except Exception:
+                    pass
+            old_log = OLD_DATA_DIR / "alerts.log"
+            if old_log.exists() and not LOG_FILE.exists():
+                try:
+                    LOG_FILE.write_text(old_log.read_text())
+                except Exception:
+                    pass
+
+    def _load_blocked_ips(self):
+        if BLOCKED_IPS_FILE.exists():
+            for line in BLOCKED_IPS_FILE.read_text().strip().split("\n"):
+                ip = line.strip()
+                if ip and not ip.startswith("#"):
+                    self.blocked_ips.add(ip)
+        else:
+            # Seed defaults
+            BLOCKED_IPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.blocked_ips = {"198.105.127.210", "136.0.9.8"}
+            BLOCKED_IPS_FILE.write_text("\n".join(sorted(self.blocked_ips)) + "\n")
+
+    def _update_tray(self):
+        try:
+            cpu = psutil.cpu_percent(interval=0)
+            ram = psutil.virtual_memory()
+            ram_warn = self.settings.get("ram_warn")
+
+            alert_count = len(self.alerts)
+            status = f"C:{cpu:.0f}% R:{ram.percent:.0f}%"
+            if alert_count:
+                status += f" [{alert_count}!]"
+            self.indicator.set_label(status, "")
+
+            if ram.percent > ram_warn or cpu > 90:
+                self.indicator.set_icon_full("dialog-warning", "High usage")
+            elif self.alerts:
+                self.indicator.set_icon_full("dialog-error", "Alerts active")
+            else:
+                self.indicator.set_icon_full("utilities-system-monitor", "Normal")
+
+            self.item_cpu.set_label(f"CPU: {cpu:.1f}%")
+            ram_gb = ram.used / (1024**3)
+            total_gb = ram.total / (1024**3)
+            self.item_ram.set_label(f"RAM: {ram_gb:.1f}/{total_gb:.0f} GB ({ram.percent:.0f}%)")
+
+            # Deep scan periodically (with adaptive backoff under load)
+            now = time.time()
+            scan_interval = self.settings.get("deep_scan_interval")
+            if cpu > 90:
+                scan_interval *= 4
+            elif cpu > 70:
+                scan_interval *= 2
+            if now - self.last_deep_scan > scan_interval:
+                self._deep_scan()
+        except Exception as e:
+            log_alert(f"tray update error: {e}")
+        return True
+
+    def _deep_scan(self):
+        self.last_deep_scan = time.time()
+        new_alerts = self.threat_engine.scan()
+
+        if new_alerts:
+            max_mem = self.settings.get("max_alerts_memory")
+            self.alerts.extend(new_alerts)
+            # Cap in-memory alerts
+            if len(self.alerts) > max_mem:
+                self.alerts[:] = self.alerts[-max_mem:]
+            count = len(self.alerts)
+            self.item_alerts.set_label(f"!! {count} alert(s) !!")
+            if self.settings.get("notifications_enabled"):
+                self._notify(new_alerts)
+
+    def _notify(self, alerts):
+        for a in alerts:
+            title = f"FlowGuard: {a['name']} (PID {a['pid']})"
+            body = ", ".join(a['threats'])
+            try:
+                subprocess.Popen([
+                    "notify-send", "-u", "critical",
+                    "-i", "dialog-error", title, body
+                ])
+            except FileNotFoundError:
+                pass
+
+    def _quick_fix(self, _widget):
+        """Run basic system maintenance: flush DNS, clear RAM cache, drop old journals."""
+        fixes = []
+        try:
+            # 1. Flush DNS cache
+            subprocess.Popen(
+                ["systemd-resolve", "--flush-caches"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            fixes.append("DNS cache flushed")
+        except Exception:
+            pass
+        try:
+            # 2. Clear page cache (doesn't need root on some setups, silent fail is fine)
+            subprocess.Popen(
+                ["pkexec", "sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            fixes.append("RAM cache cleared")
+        except Exception:
+            pass
+        try:
+            # 3. Trim old journal logs (>2 days)
+            subprocess.Popen(
+                ["pkexec", "journalctl", "--vacuum-time=2d"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            fixes.append("Old journal logs trimmed")
+        except Exception:
+            pass
+        try:
+            # 4. Reap zombies by killing their parent processes
+            zombies_by_parent = collections.Counter()
+            for p in psutil.process_iter(['pid', 'ppid', 'status']):
+                try:
+                    if p.info.get('status') == psutil.STATUS_ZOMBIE:
+                        ppid = p.info.get('ppid', 0)
+                        if ppid and ppid > 1:
+                            zombies_by_parent[ppid] += 1
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            parents_killed = 0
+            total_zombies = 0
+            for ppid, count in zombies_by_parent.items():
+                if count > 5:
+                    try:
+                        os.kill(ppid, signal.SIGTERM)
+                        parents_killed += 1
+                        total_zombies += count
+                    except PermissionError:
+                        try:
+                            subprocess.Popen(
+                                ["pkexec", "kill", "-TERM", str(ppid)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            )
+                            parents_killed += 1
+                            total_zombies += count
+                        except Exception:
+                            pass
+                    except ProcessLookupError:
+                        pass
+            if parents_killed:
+                fixes.append(f"{parents_killed} zombie parent(s) killed ({total_zombies} zombies)")
+        except Exception:
+            pass
+        try:
+            # 5. Clear /tmp files older than 7 days owned by current user
+            uid = os.getuid()
+            cleaned = 0
+            for entry in Path("/tmp").iterdir():
+                try:
+                    if entry.stat().st_uid == uid and entry.is_file():
+                        age_days = (time.time() - entry.stat().st_mtime) / 86400
+                        if age_days > 7:
+                            entry.unlink()
+                            cleaned += 1
+                except (PermissionError, OSError):
+                    pass
+            if cleaned:
+                fixes.append(f"{cleaned} old tmp file(s) removed")
+        except Exception:
+            pass
+
+        summary = ", ".join(fixes) if fixes else "Nothing to fix"
+        try:
+            subprocess.Popen([
+                "notify-send", "-i", "dialog-information",
+                "FlowGuard Quick Fix", summary
+            ])
+        except FileNotFoundError:
+            pass
+
+    def _toggle_window(self, _widget=None):
+        self.window.toggle_visible()
+
+    def _quit(self, _widget):
+        self.window._save_window_state()
+        self.firewall.cleanup()
+        Gtk.main_quit()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Main
+# ──────────────────────────────────────────────────────────────────────
+
+def main():
+    # Single instance check
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(LOCK_FILE, 'w')
+    try:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except IOError:
+        print("FlowGuard is already running.")
+        sys.exit(0)
+
+    # Prefer dark theme so tray menus & widgets don't inherit light system theme
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings:
+        gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
+
+    # Apply CSS at USER priority to override system/dark theme defaults
+    css_provider = Gtk.CssProvider()
+    css_provider.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(),
+        css_provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_USER,
+    )
+
+    app = FlowGuardIndicator()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
